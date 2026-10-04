@@ -62,22 +62,13 @@ describe('resolveWalletInput', () => {
     })
   })
 
-  it('refuses a kind this screen does not implement', async () => {
-    // A wallet API message classifies positively and has no handler here.
+  it('routes a protocols message to issuance without storing it', async () => {
     const message = JSON.stringify({
-      type: 'VerifiablePresentationRequest',
       protocols: { vcapi: 'https://example.test/exchange' }
     })
-
-    const thrown = await resolveWalletInput(message).catch(err => err)
-
-    if (thrown instanceof WalletInputUnsupportedError) {
-      expect(thrown.code).toBe('unsupported')
-    } else {
-      // Classified as credentials (the fallback), which the resolver then
-      // refuses on its own terms -- either way the input never silently
-      // becomes a stored credential.
-      expect(thrown).toBeInstanceOf(Error)
-    }
+    expect(await resolveWalletInput(message)).toEqual({
+      kind: 'credential-offer',
+      url: 'https://example.test/exchange'
+    })
   })
 })

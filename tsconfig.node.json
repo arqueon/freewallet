@@ -26,6 +26,7 @@
     "vite.config.ts",
     "vitest.conformance.config.ts",
     "playwright.config.ts",
+    "playwright.udg.config.ts",
     "playwright.was.config.ts"
   ]
 }
