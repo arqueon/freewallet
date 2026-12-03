@@ -1,0 +1,11 @@
+scripts:
+  setup: |
+    bash scripts/orca-worktree.sh setup
+  archive: |
+    bash scripts/orca-worktree.sh archive
+setupAgentStartupPolicy: wait-for-setup
+defaultTabs:
+  - title: Agente
+  - title: Preview Vite
+    command: bash scripts/orca-worktree.sh dev
+    color: "#2563eb"
