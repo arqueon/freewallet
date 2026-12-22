@@ -3,7 +3,7 @@ scripts:
     bash scripts/orca-worktree.sh setup
   archive: |
     bash scripts/orca-worktree.sh archive
-setupAgentStartupPolicy: wait-for-setup
+setupAgentStartupPolicy: start-immediately
 defaultTabs:
   - title: Agente
   - title: Preview Vite
