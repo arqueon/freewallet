@@ -23,7 +23,7 @@ PORT_MIN="${ORCA_PORT_MIN:-5200}"
 PORT_MAX="${ORCA_PORT_MAX:-5299}"
 # --------------------------------------------------------------------------
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENV_FILE="$ROOT/.orca-worktree.env"
 PID_FILE="$ROOT/.orca-worktree-vite.pid"
 # Lock compartido por todos los worktrees del repo (directorio común de git).
@@ -41,31 +41,37 @@ claimed = set()
 try:
     out = subprocess.run(["git", "-C", root, "worktree", "list", "--porcelain"],
                          capture_output=True, text=True, check=True).stdout
-    for line in out.splitlines():
-        if not line.startswith("worktree "):
-            continue
-        path = line[9:]
-        if os.path.realpath(path) == os.path.realpath(root):
-            continue
-        try:
-            txt = open(os.path.join(path, ".orca-worktree.env")).read()
-        except OSError:
-            continue
-        # Formato estricto y una sola aparición por clave; si no, el archivo se
-        # rechaza (ese worktree regenerará el suyo al validarlo).
-        keys = ("ORCA_WORKSPACE_NAME", "ORCA_VITE_PORT")
-        seen = {}
-        ok = len(txt.splitlines()) <= 10
-        for ln in txt.splitlines():
-            m = re.fullmatch(r'(%s)="([A-Za-z0-9._-]*)"' % "|".join(keys), ln)
-            if not m or m.group(1) in seen:
-                ok = False
-                break
-            seen[m.group(1)] = m.group(2)
-        if ok and "ORCA_VITE_PORT" in seen and seen["ORCA_VITE_PORT"].isdigit():
-            claimed.add(int(seen["ORCA_VITE_PORT"]))
-except Exception:
-    pass
+except (OSError, subprocess.CalledProcessError) as err:
+    # Sin la lista de worktrees no se pueden conocer los puertos reservados.
+    sys.exit("No se pudo ejecutar 'git worktree list': %s" % err)
+for line in out.splitlines():
+    if not line.startswith("worktree "):
+        continue
+    path = line[9:]
+    if os.path.realpath(path) == os.path.realpath(root):
+        continue
+    # Un archivo ilegible de otro worktree solo omite a ese worktree.
+    try:
+        with open(os.path.join(path, ".orca-worktree.env"), encoding="utf-8") as fh:
+            txt = fh.read()
+    except FileNotFoundError:
+        continue
+    except (OSError, UnicodeDecodeError) as err:
+        print("aviso: se omite %s/.orca-worktree.env: %s" % (path, err), file=sys.stderr)
+        continue
+    # Formato estricto y una sola aparición por clave; si no, el archivo se
+    # rechaza (ese worktree regenerará el suyo al validarlo).
+    keys = ("ORCA_WORKSPACE_NAME", "ORCA_VITE_PORT")
+    seen = {}
+    ok = len(txt.splitlines()) <= 10
+    for ln in txt.splitlines():
+        m = re.fullmatch(r'(%s)="([A-Za-z0-9._-]*)"' % "|".join(keys), ln)
+        if not m or m.group(1) in seen:
+            ok = False
+            break
+        seen[m.group(1)] = m.group(2)
+    if ok and "ORCA_VITE_PORT" in seen and seen["ORCA_VITE_PORT"].isdigit():
+        claimed.add(int(seen["ORCA_VITE_PORT"]))
 start = int(hashlib.sha256(seed.encode()).hexdigest()[:8], 16) % span
 for i in range(span):
     port = pmin + (start + i) % span
@@ -152,13 +158,6 @@ group_pids() { # pgid: pids vivos (no zombis) del grupo
   ps -eo pid=,pgid=,stat= 2>/dev/null | awk -v g="$1" '$2==g && $3 !~ /^Z/ {print $1}'
 }
 
-# Todos los procesos vivos del grupo llevan el token (propiedad verificable).
-group_all_token() { # pgid token
-  local p any=0
-  for p in $(group_pids "$1"); do any=1; has_token "$p" "$2" || return 1; done
-  [ "$any" -eq 1 ]
-}
-
 # TERM, luego KILL, sobre el grupo. 0 si no queda ningún proceso vivo.
 kill_group() { # pgid
   kill -TERM -- "-$1" 2>/dev/null || true
@@ -218,22 +217,44 @@ run_registered() { # pidfile cmd...
   exit "$rc"
 }
 
+# Todos los procesos vivos del grupo llevan el token y pertenecen a la sesión
+# registrada (propiedad verificable también para huérfanos).
+group_all_owned() { # pgid token sid
+  local p any=0 info
+  for p in $(group_pids "$1"); do
+    any=1
+    has_token "$p" "$2" || return 1
+    info="$(pid_info "$p")"
+    [ "${info#* }" = "$3" ] || return 1
+  done
+  [ "$any" -eq 1 ]
+}
+
 # Detiene solo el proceso (y su grupo) registrado, tras comprobar propiedad.
+# Devuelve 0 si no queda nada propio vivo (o el registro es basura inerte) y
+# 1 si algo vivo no se pudo verificar o detener; en ese caso no mata nada
+# ajeno y conserva el registro.
 stop_registered() { # pidfile etiqueta
-  local pidfile="$1" label="$2" pid start pgid sid tok extra
-  local lockfd; exec {lockfd}>"${pidfile%.pid}.lock"; flock "$lockfd"
+  local pidfile="$1" label="$2" pid start pgid sid tok extra cur
+  local lockfd
+  exec {lockfd}>"${pidfile%.pid}.lock" || { echo "ERROR: no se pudo abrir el lock de $label." >&2; return 1; }
+  if ! flock "$lockfd"; then
+    echo "ERROR: no se pudo obtener el lock de $label; no se mata nada." >&2
+    exec {lockfd}>&-; return 1
+  fi
   if [ ! -f "$pidfile" ]; then exec {lockfd}>&-; return 0; fi
   if ! read -r pid start pgid sid tok extra < "$pidfile" 2>/dev/null \
      || ! [[ "${pid:-}" =~ ^[0-9]+$ && "${pgid:-}" =~ ^[0-9]+$ && "${sid:-}" =~ ^[0-9]+$ ]] \
-     || [ -z "${start:-}" ] || [ -z "${tok:-}" ] || [ -n "${extra:-}" ]; then
+     || [ -z "${start:-}" ] || ! is_token "${tok:-}" || [ -n "${extra:-}" ]; then
     echo "Registro de $label inconsistente: no se mata nada."
     rm -f "$pidfile"; exec {lockfd}>&-; return 0
   fi
-  if [ "$(proc_start "$pid")" != "$start" ]; then
+  cur="$(proc_start "$pid")"
+  if [ -z "$cur" ]; then
     # El líder ya no existe: si quedan descendientes en el grupo, solo se actúa
-    # cuando TODOS llevan el token de este lanzamiento.
+    # cuando TODOS llevan el token de este lanzamiento y la sesión registrada.
     if [ "$pgid" = "$pid" ] && group_alive "$pgid"; then
-      if group_all_token "$pgid" "$tok" && kill_group "$pgid"; then
+      if group_all_owned "$pgid" "$tok" "$sid" && kill_group "$pgid"; then
         echo "Detenidos descendientes huérfanos de $label (grupo $pgid)."
         rm -f "$pidfile"; exec {lockfd}>&-; return 0
       fi
@@ -243,12 +264,13 @@ stop_registered() { # pidfile etiqueta
     echo "Registro de $label obsoleto (el proceso ya no existe): no se mata nada."
     rm -f "$pidfile"; exec {lockfd}>&-; return 0
   fi
-  # Propiedad: el pid debe liderar su grupo y su sesión (creados por setsid) y
-  # llevar el token de este lanzamiento.
-  if [ "$pgid" != "$pid" ] || [ "$sid" != "$pid" ] \
+  # El pid existe: debe ser exactamente el lanzamiento registrado (mismo
+  # starttime, líder de su grupo y sesión, con el token). Si no, es un proceso
+  # ajeno que reutilizó el pid o un registro manipulado: se rechaza sin matar.
+  if [ "$cur" != "$start" ] || [ "$pgid" != "$pid" ] || [ "$sid" != "$pid" ] \
      || [ "$(pid_info "$pid")" != "$pid $pid" ] || ! has_token "$pid" "$tok"; then
-    echo "El pid $pid de $label no es un lanzamiento propio verificable: no se mata nada."
-    rm -f "$pidfile"; exec {lockfd}>&-; return 0
+    echo "ERROR: el pid $pid de $label está vivo pero no coincide con el lanzamiento registrado (starttime, grupo, sesión o token); no se mata nada y se conserva el registro." >&2
+    exec {lockfd}>&-; return 1
   fi
   if ! kill_group "$pgid"; then
     echo "ERROR: quedan procesos vivos en el grupo de $label (pgid $pgid); registro conservado." >&2
@@ -324,14 +346,17 @@ EOT
   archive)
     rc=0
     stop_registered "$PID_FILE" vite || rc=1
-    exec 9>"$PORT_LOCK"; flock 9
-    rm -f "$ENV_FILE" "$ROOT"/.orca-worktree.env.*
-    exec 9>&-
+    # Solo se borra la reserva de puerto si el proceso registrado quedó detenido.
+    if [ "$rc" -eq 0 ]; then
+      exec 9>"$PORT_LOCK"; flock 9
+      rm -f "$ENV_FILE" "$ROOT"/.orca-worktree.env.*
+      exec 9>&-
+    fi
     # Los .lock se conservan (estables mientras viva el worktree; ignorados por git).
     if [ "$rc" -eq 0 ]; then
       echo "Worktree limpiado ($PROJECT_NAME): solo procesos registrados y archivos temporales."
     else
-      echo "Limpieza incompleta: hay procesos propios que no se pudieron detener." >&2
+      echo "Limpieza incompleta: un proceso registrado no se pudo detener o verificar; se conserva .orca-worktree.env." >&2
     fi
     exit "$rc"
     ;;
