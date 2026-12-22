@@ -43,6 +43,11 @@ Read @ARCHITECTURE.md before making changes, and the topic doc under
 docs" section indexes them, and its ceremony inventory names the doc for each
 ceremony.
 
+## Orca worktrees
+
+`scripts/orca-worktree.sh {setup|info|dev|test|archive}` gives each worktree its own
+Vite port (5200-5299); setup installs nothing, `dev` installs on demand.
+
 ## Environment Variables
 
 The authoritative table of environment variables (all optional; the app runs
